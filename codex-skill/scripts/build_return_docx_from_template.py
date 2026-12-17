@@ -4,10 +4,12 @@ import argparse
 import os
 import re
 import shutil
+from copy import deepcopy
 from pathlib import Path
 
 from docx import Document
 from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from docx.shared import Pt
 
 
@@ -220,6 +222,28 @@ def prevent_row_split(row) -> None:
         tr_pr.append(OxmlElement("w:cantSplit"))
 
 
+def remove_redundant_template_section(doc) -> None:
+    """Remove the continuous break only when both sections share page settings."""
+    if len(doc.sections) != 2:
+        return
+    first, last = (section._sectPr for section in doc.sections)
+    first_type = first.find(qn("w:type"))
+    last_type = last.find(qn("w:type"))
+    if any(node is None or node.get(qn("w:val")) != "continuous" for node in (first_type, last_type)):
+        return
+    reference_tags = {qn("w:headerReference"), qn("w:footerReference")}
+    if any(child.tag in reference_tags for child in last):
+        return
+    def settings(element):
+        return [(child.tag, tuple(sorted(child.attrib.items()))) for child in element if child.tag not in reference_tags]
+    if settings(first) != settings(last):
+        return
+    for child in reversed(list(first)):
+        if child.tag in reference_tags:
+            last.insert(0, deepcopy(child))
+    first.getparent().remove(first)
+
+
 def write_footer(cell, text: str) -> None:
     cell.text = ""
     for index, line in enumerate(text.splitlines()):
@@ -249,6 +273,7 @@ def build_docx(template: Path, draft: Path, output: Path) -> None:
     try:
         shutil.copy2(template, temporary_output)
         doc = Document(temporary_output)
+        remove_redundant_template_section(doc)
         doc.styles["Normal"].font.name = "Yu Gothic"
         doc.styles["Normal"].font.size = Pt(10.5)
 

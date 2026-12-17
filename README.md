@@ -6,7 +6,7 @@
 
 ## 標準手順
 
-通常のプレチェックは [v3手順](docs/precheck_v3_workflow.md) を使用します。返却Word、必要時だけ確認事項.md、内部正本 `_internal/review_state.json` を保存します。担当別報告書や01～07のMarkdownは生成しません。原文・全規則の確認、独立担当、根拠照合、全頁目視、転記検証は維持します。利用量は明示依頼時だけ記録します。
+スキルver.2.1は [v3手順](docs/precheck_v3_workflow.md) を使用します。返却Word、必要時だけ確認事項.md、内部正本 `_internal/review_state.json` を保存します。一次2名は並行して確認し、統合後に別の担当が根拠と転記を照合します。返却Wordは全頁の自動文字照合、全頁の概観と必要箇所の詳細確認を行います。利用量は明示依頼時だけ記録します。
 
 ## 主な機能
 
@@ -61,7 +61,7 @@ cp -R ./ethics-precheck/codex-skill "${CODEX_HOME:-$HOME/.codex}/skills/ethics-p
 
 - Skills を利用できる Codex 環境
 - Python 3.9 以上
-- Python パッケージ: `pdfplumber`、`pypdf`、`python-docx`
+- Python パッケージは `pdfplumber`、`pypdf`、`python-docx`、`pypdfium2`、`Pillow`
 - PDF/DOCX の読み書きが許可されたローカル作業環境
 
 補助スクリプトの依存関係は、インストール後に次で導入できます。
@@ -72,7 +72,7 @@ python -m pip install -r "$env:USERPROFILE\.codex\skills\ethics-precheck\require
 
 macOS / Linux では `$CODEX_HOME/skills/ethics-precheck/requirements.txt`（`CODEX_HOME` 未設定時は `~/.codex/skills/ethics-precheck/requirements.txt`）を指定してください。
 
-DOCX の全ページを画像または PDF にレンダリングできる環境があると、構造確認に加えて目視確認まで行えます。レンダリング手段がない場合、Skill はその制約を明記し、視覚的QAを完了扱いにしません。
+返却Wordの最終照合にはローカルのLibreOfficeを使用します。変換できない場合や全頁の文字照合が不一致の場合は、完了扱いにしません。
 
 ## 使用例
 
@@ -93,7 +93,7 @@ $ethics-precheck を使って、この再申請を51項目すべてゼロベー�
 視覚的QAを含む確認:
 
 ```text
-$ethics-precheck で返却用 Word を作成し、可能なら全ページをレンダリングして表崩れ、切れ、転記位置も確認してください。
+$ethics-precheck で返却用Wordを作成し、全頁を概観して指摘欄や下部枠を拡大確認してください。
 ```
 
 ## 入力と出力

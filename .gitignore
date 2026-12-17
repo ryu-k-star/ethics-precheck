@@ -5,6 +5,7 @@ output/
 outputs/
 cache/
 .precheck-cache/
+.precheck-cache-*/
 
 # Local extraction / render artifacts
 *.log

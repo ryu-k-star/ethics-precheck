@@ -15,6 +15,23 @@ SPEC.loader.exec_module(BUILDER)
 
 
 class ReturnDocxFilenameGateTests(unittest.TestCase):
+    def test_redundant_continuous_section_is_removed(self):
+        document = BUILDER.Document(self.template_path())
+        from docx.enum.section import WD_SECTION
+        document.add_section(WD_SECTION.CONTINUOUS)
+        self.assertEqual(len(document.sections), 2)
+        BUILDER.remove_redundant_template_section(document)
+        self.assertEqual(len(document.sections), 1)
+        self.assertEqual(len(document.tables[0].rows), 52)
+
+    def test_section_with_different_margins_is_preserved(self):
+        document = BUILDER.Document(self.template_path())
+        from docx.enum.section import WD_SECTION
+        document.add_section(WD_SECTION.CONTINUOUS)
+        document.sections[1].left_margin += 12700
+        BUILDER.remove_redundant_template_section(document)
+        self.assertEqual(len(document.sections), 2)
+
     @staticmethod
     def template_path() -> Path:
         return Path(__file__).parents[1] / "★倫理申請_修正対応依頼.docx"

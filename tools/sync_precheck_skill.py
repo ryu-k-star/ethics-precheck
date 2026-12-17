@@ -10,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MAPPING = {
+    "tools/precheck_layout.py": "scripts/precheck_layout.py",
     "rules/README.md": "references/rules/rules-index.md",
     "rules/R1_項目間整合ルール.md": "references/rules/r1-cross-document-consistency.md",
     "rules/R2_必須記載チェックリスト.md": "references/rules/r2-required-content.md",

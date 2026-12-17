@@ -19,8 +19,8 @@ import precheck_packets as p
 from precheck_render import render as render_views
 from build_return_docx_from_template import build_docx, sanitize_filename_component
 from precheck_verify import verify as verify_views
-from docx import Document
 import precheck_history as history
+import precheck_layout as layout
 
 BASE_FILES = ("00_source_manifest.json", "00_extracted_pages.json", "00_timeline_facts.json",
               "00_rule_ledger.json", "00_fact_pack.json", "00_r3_hits.json")
@@ -144,41 +144,26 @@ def snapshot(state, stage, packet_name, word=None):
     return {"packet_sha256": p.digest(stage / packet_name),
             "inputs": {name: p.digest(stage / name) for name in names},
             "template_sha256": p.digest(Path(state["template"])),
-            "word": str(word.resolve()) if word else None, "word_sha256": p.digest(word) if word else None}
+            "word": str(word.resolve()) if word else None, "word_sha256": p.digest(word) if word else None,
+            **({"layout_hash": p.object_hash(state.get("pdf_review"))} if word else {})}
 
 
 def factcheck_packet(state, stage, word=None):
-    result = p.later_packet(stage, Path(state["rules"]), Path(state["cache"]), "factcheck", word)
-    path = stage / result["packet"]
-    # Findings, original evidence and timeline remain. Do not send machine-derived
-    # 108-row and 52-row duplicate reports to the model a second time.
-    body = path.read_text(encoding="utf-8").split("\n# 03_サブAI別レビュー結果.md", 1)[0]
-    body += "\n# 人間確認事項\n" + (stage / "05_人間確認事項.md").read_text(encoding="utf-8")
-    if word:
-        doc = Document(word)
-        body += "\n# 実際のWord（記入欄と下部枠。空欄・全行転記は機械検証）\n"
-        body += "\n".join(para.text for para in doc.paragraphs if para.text.strip())
-        body += "\n" + "\n".join(" | ".join(c.text for c in row.cells) for row in doc.tables[0].rows if row.cells[1].text.strip())
-        body += "\n" + doc.tables[1].cell(0, 0).text
-    path.write_text(body, encoding="utf-8")
-    meta_path = stage / (result["packet"] + ".manifest.json")
-    meta = p.read_json(meta_path)
-    meta["packet_sha256"] = p.digest(path)
-    p.dump(meta_path, meta)
-    receipt_path = stage / (result["packet"] + ".receipt-template.json")
-    receipt = p.read_json(receipt_path)
-    receipt["packet_sha256"] = meta["packet_sha256"]
-    p.dump(receipt_path, receipt)
-    return result
+    return p.later_packet(stage, Path(state["rules"]), Path(state["cache"]), "factcheck", word, compact=True)
 
 
 def preflight_stage(state, stage):
     """Run the same pre-Word checks used by final verification."""
-    return verify_views(argparse.Namespace(
+    result = verify_views(argparse.Namespace(
         rules=Path(state["rules"]), timeline=stage / "00_timeline_facts.json",
         ledger=stage / "00_rule_ledger.json", review=stage / "03_サブAI別レビュー結果.md",
         draft=stage / "04_指摘事項書ドラフト.md", factcheck=stage / "06_ファクトチェック結果.md",
         preflight=True))
+    packet_result = p.gate(stage)
+    result["checks"].append({"id": "packets.coverage_freshness_independence",
+                             "passed": packet_result["passed"], "detail": str(packet_result.get("errors", []))})
+    result["passed"] = all(c["passed"] for c in result["checks"])
+    return result
 
 
 def require_preflight(state, stage):
@@ -194,7 +179,35 @@ def preflight(out):
         return preflight_stage(state, stage)
 
 
-def view(out, role, template=False, ids=None, query=None, word=None):
+def prepare_layout(out, state, before, word, all_pages):
+    previous = state.get("pdf_review", {})
+    if (previous.get("passed") and previous.get("word_sha256") == p.digest(word)
+            and (not all_pages or previous.get("all_pages")) and layout.available(previous)):
+        return
+    state["checks"].pop("final", None)
+    state["pending"].pop("final", None)
+    state.pop("verification", None)
+    try:
+        report = layout.inspect(word, all_pages)
+    except Exception as exc:
+        report = {"passed": False, "error": str(exc), "word_sha256": p.digest(word)}
+    state["pdf_review"] = report
+    try:
+        save(out, state, before)
+    except Exception:
+        layout.release(report)
+        raise
+    layout.release(previous)
+    if not report["passed"]:
+        failed = [r["page"] for r in report.get("pages", []) if not r["matched"]]
+        raise ValueError("W-7: " + report.get("error", f"PDF文字不一致または空白頁 {failed}"))
+
+
+def view(out, role, template=False, ids=None, query=None, word=None, *, with_template=False, all_pages=False):
+    if with_template and (role not in (*ROLES, "factcheck") or template):
+        raise ValueError("--with-template requires a reviewer role without --template")
+    if all_pages and (role != "factcheck" or not word):
+        raise ValueError("--all-pages requires final factcheck")
     state = read(out)
     before = p.object_hash(state)
     if role == "history":
@@ -206,6 +219,9 @@ def view(out, role, template=False, ids=None, query=None, word=None):
     with materialize(state, documents=role == "factcheck") as stage:
         if role in ROLES:
             name = f"packets/{role}.receipt-template.json" if template else f"packets/{role}.md"
+            if with_template:
+                receipt = p.read_json(stage / f"packets/{role}.receipt-template.json")
+                return json.dumps(receipt, ensure_ascii=False) + "\n" + (stage / name).read_text(encoding="utf-8")
             return (stage / name).read_text(encoding="utf-8")
         if role == "sources":
             value = p.select_sources(stage, ids or [], query) if ids or query else p.read_json(stage / "packets/source_catalog.json")
@@ -219,13 +235,25 @@ def view(out, role, template=False, ids=None, query=None, word=None):
             return json.dumps(state["data"]["00_timeline_facts.json"], ensure_ascii=False, indent=2)
         if role == "editor":
             result = p.later_packet(stage, Path(state["rules"]), Path(state["cache"]), "editor")
-            return (stage / result["packet"]).read_text(encoding="utf-8")
+            schema = state["data"]["00_rule_ledger.json"]["disposition_schema"]
+            return ("# 採否の記録形式（値は例）\n" + json.dumps(schema, ensure_ascii=False) +
+                    "\n# 候補と採否\n" + (stage / result["packet"]).read_text(encoding="utf-8"))
         if role != "factcheck":
             raise ValueError("Unknown view")
         if not word:
             require_preflight(state, stage)
         if word and state.get("word") != str(word.resolve()):
             raise ValueError("Use the Word generated for this output")
+        if word and not (template or with_template or all_pages) and state.get("verification", {}).get("passed"):
+            prior = state["checks"]["final"]
+            check_receipt(state, stage, prior["receipt"], "final")
+            return json.dumps({"verified": True, "page_count": state["pdf_review"]["page_count"],
+                               "detail_pages": state["pdf_review"]["detail_pages"]}, ensure_ascii=False)
+        if word:
+            if "preliminary" not in state["checks"]:
+                raise ValueError("Independent preliminary factcheck required")
+            prepare_layout(out, state, before, word, all_pages)
+            before = p.object_hash(state)
         result = factcheck_packet(state, stage, word)
         bound = snapshot(state, stage, result["packet"], word)
         phase = "final" if word else "preliminary"
@@ -233,11 +261,22 @@ def view(out, role, template=False, ids=None, query=None, word=None):
         if state["checks"].get(phase, {}).get("snapshot") != bound:
             state["checks"].pop(phase, None)
         save(out, state, before)
-        if template:
+        body = (stage / result["packet"]).read_text(encoding="utf-8")
+        if word:
+            report = state["pdf_review"]
+            overview = {"folder": report["folder"], "images": list(report["images"]),
+                        "pages": report["page_count"], "warnings": report["warnings"],
+                        "focus": {r["page"]: r["focus"] for r in report["pages"] if r["focus"]}}
+            body = "# W-7 文字照合一致・目視対象（先頭からの頁番号）\n" + json.dumps(overview, ensure_ascii=False) + "\n" + body
+        if template or with_template:
             receipt = p.read_json(stage / (result["packet"] + ".receipt-template.json"))
             receipt.update(role="factcheck", phase=phase, snapshot_hash=p.object_hash(bound))
-            return json.dumps(receipt, ensure_ascii=False, indent=2)
-        return f"phase={phase}\nsnapshot_hash={p.object_hash(bound)}\n" + (stage / result["packet"]).read_text(encoding="utf-8")
+            if word:
+                receipt.update(overview_pages_checked=[], detail_pages_checked=[])
+            if template:
+                return json.dumps(receipt, ensure_ascii=False, indent=2)
+            return json.dumps(receipt, ensure_ascii=False) + "\n" + body
+        return f"phase={phase}\nsnapshot_hash={p.object_hash(bound)}\n" + body
 
 
 def check_receipt(state, stage, receipt, phase):
@@ -251,6 +290,20 @@ def check_receipt(state, stage, receipt, phase):
     primary = {r.get("reviewer") for r in state["receipts"].values()}
     if not receipt.get("reviewer") or receipt["reviewer"] in primary:
         raise ValueError("Factchecker must be independent")
+    if word:
+        preliminary = state["checks"].get("preliminary", {})
+        if receipt["reviewer"] != preliminary.get("receipt", {}).get("reviewer"):
+            raise ValueError("Use the same independent factchecker for both phases")
+        if any(preliminary["snapshot"][key] != expected[key] for key in ("inputs", "template_sha256")):
+            raise ValueError("Preliminary evidence changed; repeat the independent review")
+        report = state["pdf_review"]
+        if report.get("passed") is not True or report["word_sha256"] != expected["word_sha256"]:
+            raise ValueError("W-7 PDF comparison failed or stale")
+        for key, required in (("overview_pages_checked", list(range(1, report["page_count"] + 1))),
+                              ("detail_pages_checked", report["detail_pages"])):
+            pages = receipt.get(key)
+            if not isinstance(pages, list) or any(type(n) is not int for n in pages) or sorted(pages) != required:
+                raise ValueError(f"Incomplete visual review: {key}")
     dispositions = state["data"]["00_rule_ledger.json"].get("dispositions", [])
     findings = receipt.get("findings", [])
     if sorted(f.get("finding_id", "") for f in findings) != sorted(f["finding_id"] for f in dispositions):
@@ -263,19 +316,23 @@ def check_receipt(state, stage, receipt, phase):
     return expected
 
 
-def record(out, payload):
+def record(out, payload, peer=None):
     state = read(out)
     before = p.object_hash(state)
     role = payload.get("role")
+    if peer is not None and {role, peer.get("role")} != set(ROLES):
+        raise ValueError("Paired record requires both primary reviewers")
     with materialize(state, documents=role == "factcheck") as stage:
         if role in ROLES:
             combined = dict(state["receipts"])
             combined[role] = payload
+            if peer is not None:
+                combined[peer["role"]] = peer
             errors, _ = p.review_errors(stage, list(combined.values()))
             errors = [e for e in errors if e != "missing reviewer"]
             if errors:
                 raise ValueError("; ".join(errors))
-            state["receipts"][role] = payload
+            state["receipts"] = combined
             if set(state["receipts"]) == set(ROLES):
                 paths = []
                 for name, receipt in state["receipts"].items():
@@ -303,12 +360,14 @@ def record(out, payload):
             if phase not in {"preliminary", "final"}:
                 raise ValueError("Factcheck phase must be preliminary/final")
             bound = check_receipt(state, stage, payload, phase)
+            if phase == "final" and not layout.available(state["pdf_review"]):
+                raise ValueError("Visual preview missing or changed. Reissue the final view")
             state["checks"][phase] = {"snapshot": bound, "receipt": payload}
         else:
             raise ValueError("Unknown role")
     state.pop("verification", None)
     save(out, state, before)
-    return {"recorded": role, "internal_file": str(state_path(out))}
+    return {"recorded": role if peer is None else list(ROLES), "internal_file": str(state_path(out))}
 
 
 def render(out, date):
@@ -366,6 +425,9 @@ def verify(out):
             result = verify_views(argparse.Namespace(rules=Path(state["rules"]), timeline=stage / "00_timeline_facts.json",
                 ledger=stage / "00_rule_ledger.json", review=stage / "03_サブAI別レビュー結果.md", draft=stage / "04_指摘事項書ドラフト.md",
                 factcheck=stage / "06_ファクトチェック結果.md", word=word))
+            result["checks"].append({"id": "word.pdf_text_and_visual_coverage", "passed": True,
+                                     "detail": {"page_count": state["pdf_review"]["page_count"],
+                                                "detail_pages": state["pdf_review"]["detail_pages"]}})
         # Detailed checks stay in the one internal state; no additional report file.
     except (OSError, ValueError, KeyError, TypeError) as exc:
         result = {"passed": False, "errors": [str(exc)]}
@@ -373,6 +435,8 @@ def verify(out):
     if result.get("passed"):
         history.seal_baseline(state, word)
     save(out, state, before)
+    if result.get("passed"):
+        layout.release(state["pdf_review"])
     return result
 
 
@@ -393,28 +457,36 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--role", default="ledger")
     parser.add_argument("--template", action="store_true")
+    parser.add_argument("--with-template", action="store_true",
+                        help="Print reviewer receipt JSON on line one, followed by its evidence")
+    parser.add_argument("--all-pages", action="store_true", help="Enlarge all pages during final review")
     parser.add_argument("--ids", nargs="*")
     parser.add_argument("--query")
     parser.add_argument("--word", type=Path)
-    parser.add_argument("--input", type=Path)
+    parser.add_argument("--input", type=Path, nargs="+")
     parser.add_argument("--consume", action="store_true")
     parser.add_argument("--date")
     args = parser.parse_args()
+    if (args.with_template or args.all_pages) and args.command != "view":
+        parser.error("--with-template and --all-pages require view")
     try:
         if args.command == "view":
-            print(view(args.out, args.role, args.template, args.ids, args.query, args.word))
+            print(view(args.out, args.role, args.template, args.ids, args.query, args.word,
+                       with_template=args.with_template, all_pages=args.all_pages))
             return 0
         if args.command == "record":
-            if not args.input:
-                parser.error("--input required")
+            if not args.input or len(args.input) > 2:
+                parser.error("--input requires one record or two primary records")
             if args.consume:
-                source = args.input.resolve()
                 internal = (args.out / "_internal").resolve()
-                if source.parent != internal or source == state_path(args.out).resolve() or source.suffix != ".json":
-                    raise ValueError("Only a direct temporary JSON inside _internal may be consumed")
-            result = record(args.out, p.read_json(args.input))
+                for path in args.input:
+                    source = path.resolve()
+                    if source.parent != internal or source == state_path(args.out).resolve() or source.suffix != ".json":
+                        raise ValueError("Only a direct temporary JSON inside _internal may be consumed")
+            result = record(args.out, *(p.read_json(path) for path in args.input))
             if args.consume:
-                args.input.unlink()
+                for path in args.input:
+                    path.unlink()
         elif args.command == "preflight":
             result = preflight(args.out)
         elif args.command == "render":
