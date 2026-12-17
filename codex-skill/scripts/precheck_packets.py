@@ -317,7 +317,8 @@ def writing_excerpt(text, items, r4=False):
     result = []
     for block in blocks:
         first = block.splitlines()[0] if block else ""
-        match = re.match(r"### (?:項目)?(\d+)[.\s]", first)
+        # R4 uses 項目N, R5 uses N. followed by a space. Keep common sections 3.0 and 3.1.
+        match = re.match(r"### (?:項目)?(\d+)(?:\.\s|\s)", first)
         if not match or int(match.group(1)) in items:
             result.append(block)
         else:
@@ -328,7 +329,7 @@ def writing_excerpt(text, items, r4=False):
     return "\n".join(result)
 
 
-def later_packet(out, rules, cache, stage, word=None):
+def later_packet(out, rules, cache, stage, word=None, *, compact=False):
     bundle = load_bundle(out)
     compiled, _ = compile_rules(rules, cache)
     if compiled["key"] != bundle["rules_key"]:
@@ -339,7 +340,12 @@ def later_packet(out, rules, cache, stage, word=None):
         raise ValueError("Primary review incomplete: " + "; ".join(errors))
     index = read_json(out / "00_source_index.json")
     refs = set()
-    for finding in ledger.get("dispositions", []):
+    findings = ledger.get("dispositions", [])
+    if stage == "editor":
+        # The first editing pass precedes the director's dispositions.
+        decided = {f["finding_id"] for f in findings}
+        findings = findings + [f for f in ledger.get("review_findings", []) if f["finding_id"] not in decided]
+    for finding in findings:
         refs.update(finding.get("source_ids", []))
         for rule in ledger["rules"]:
             if rule["rule_id"] in finding.get("source_rule_ids", []):
@@ -352,22 +358,39 @@ def later_packet(out, rules, cache, stage, word=None):
     evidence = packet_text(stage, "", [index[sid] for sid in sorted(refs)])
     # Later stages may see findings; remove the blind-review contract.
     evidence = evidence.replace(CONTRACT, "根拠は原文へ照合する。推論・未確認・人間判断を分ける。\n")
-    body = json.dumps(ledger.get("dispositions", []), ensure_ascii=False, indent=2) + "\n" + evidence
+    body = json.dumps(findings, ensure_ascii=False, indent=2) + "\n" + evidence
     inputs = {str((out / "00_rule_ledger.json").resolve()): digest(out / "00_rule_ledger.json")}
     inputs[str((out / "00_timeline_facts.json").resolve())] = digest(out / "00_timeline_facts.json")
     body += "\n# 期間根拠と確認結果\n" + (out / "00_timeline_facts.json").read_text(encoding="utf-8")
     if stage == "editor":
-        items = {int(n) for f in ledger.get("dispositions", []) for n in f.get("item_numbers", [])}
+        items = {int(n) for f in findings for n in (f.get("item_numbers") or [])}
         body += "\n".join(writing_excerpt(t, items) for t in compiled["writing"])
     else:
         for name in ("03_サブAI別レビュー結果.md", "04_指摘事項書ドラフト.md", "05_人間確認事項.md"):
             path = out / name
-            body += f"\n# {name}\n" + path.read_text(encoding="utf-8")
+            if not compact:
+                body += f"\n# {name}\n" + path.read_text(encoding="utf-8")
             inputs[str(path.resolve())] = digest(path)
+        if compact:
+            if not word:
+                # Actual candidate and draft rows, without the 108-rule table or blank cells.
+                review = (out / "03_サブAI別レビュー結果.md").read_text(encoding="utf-8")
+                draft = (out / "04_指摘事項書ドラフト.md").read_text(encoding="utf-8")
+                body += "\n# 一次候補（03）\n" + "\n".join(
+                    line for line in review.splitlines() if re.match(r"^\| [AB]-\d+", line))
+                body += "\n# 初稿（04）\n" + "\n".join(
+                    line for line in draft.splitlines() if not line.startswith("|") or "| 要対応 |" in line)
+            body += "\n# 人間確認事項\n" + (out / "05_人間確認事項.md").read_text(encoding="utf-8")
         if word:
             doc = Document(word)
-            body += "\n# Word転記照合対象\n" + "\n".join(p.text for p in doc.paragraphs)
-            body += "\n" + "\n".join(" | ".join(c.text for c in r.cells) for t in doc.tables for r in t.rows)
+            if compact:
+                body += "\n# 実際のWord（記入欄と下部枠。空欄・全行転記は機械検証）\n"
+                body += "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+                body += "\n" + "\n".join(" | ".join(c.text for c in r.cells) for r in doc.tables[0].rows if r.cells[1].text.strip())
+                body += "\n" + doc.tables[1].cell(0, 0).text
+            else:
+                body += "\n# Word転記照合対象\n" + "\n".join(p.text for p in doc.paragraphs)
+                body += "\n" + "\n".join(" | ".join(c.text for c in r.cells) for t in doc.tables for r in t.rows)
             inputs[str(word.resolve())] = digest(word)
     name = f"packets/{stage}{'-with-word' if word else ''}.md"
     (out / name).write_text(body, encoding="utf-8")

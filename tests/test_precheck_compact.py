@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -26,6 +27,22 @@ class CompactTests(unittest.TestCase):
         (self.study / "plan.md").write_text("研究課題名：検証\n研究期間 2026年1月1日から2027年3月31日\n同意撤回・情報保管\n", encoding="utf-8")
         self.out = self.study / "99_プレチェック出力_compact"
         self.cache = self.base / "cache"
+        # Isolate workflow tests from LibreOffice. Actual rendering is tested separately.
+        def synthetic_layout(word, all_pages=False):
+            directory = Path(tempfile.mkdtemp(prefix="precheck-visual-"))
+            self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+            details = [1, 2, 3] if all_pages else [1, 3]
+            files = {}
+            for name in ["overview-1.png"] + [f"detail-{n}.png" for n in details]:
+                (directory / name).write_bytes(b"synthetic")
+                files[name] = p.digest(directory / name)
+            return {"folder": str(directory), "word_sha256": p.digest(word), "pdf_sha256": "synthetic",
+                    "images": files, "page_count": 3, "passed": True, "all_pages": all_pages,
+                    "warnings": [], "pages": [{"page": n, "focus": ["test"]} for n in details],
+                    "detail_pages": details}
+        stub = patch.object(c.layout, "inspect", side_effect=synthetic_layout)
+        self.inspect = stub.start()
+        self.addCleanup(stub.stop)
         c.prepare(self.study, self.out, self.cache, ROOT / "rules")
 
     def complete_primary(self, human=False, finding=False):
@@ -57,6 +74,8 @@ class CompactTests(unittest.TestCase):
     def factcheck(self, word=None):
         receipt = json.loads(c.view(self.out, "factcheck", template=True, word=word))
         receipt.update(reviewer="synthetic-factchecker", human_items_checked=True, transfer_checked=True, visual_word_checked=bool(word))
+        if word:
+            receipt.update(overview_pages_checked=[1, 2, 3], detail_pages_checked=[1, 3])
         for f in receipt["findings"]:
             f.update(status="confirmed", note="合成データによる試験記録")
         c.record(self.out, receipt)
@@ -83,6 +102,48 @@ class CompactTests(unittest.TestCase):
         self.assertEqual(json.loads(run.stdout)["layout"], "compact")
         self.assertEqual(len([x for x in out2.rglob("*") if x.is_file()]), 1)
 
+    def test_editor_can_draft_from_candidates_before_director_decides(self):
+        self.complete_primary(finding=True)
+        c.record(self.out, {"role": "director", "dispositions": []})
+        original = c.state_path(self.out).read_bytes()
+        view = c.view(self.out, "editor")
+        self.assertIn("試験用候補", view)
+        self.assertIn("### 項目9 ", view)
+        self.assertIn("### 43. ", view)
+        self.assertIn("### 44. ", view)
+        self.assertIn("### 3.0 ", view)
+        self.assertNotIn("### 項目3 ", view)
+        self.assertNotIn("### 34. ", view)
+        self.assertIn("disposition_reason", view)
+        self.assertEqual(c.state_path(self.out).read_bytes(), original)
+        with self.assertRaises(ValueError):
+            c.view(self.out, "factcheck", with_template=True)
+
+    def test_single_factcheck_view_matches_separate_views_in_both_phases(self):
+        self.complete_primary(human=True, finding=True)
+        word = None
+        for phase in ("preliminary", "final"):
+            with patch.object(p, "later_packet", wraps=p.later_packet) as build:
+                first, evidence = c.view(self.out, "factcheck", word=word, with_template=True).split("\n", 1)
+                self.assertEqual(build.call_count, 1)
+            receipt = json.loads(first)
+            self.assertEqual(receipt["phase"], phase)
+            self.assertFalse(receipt["visual_word_checked"])
+            self.assertEqual(receipt, json.loads(c.view(self.out, "factcheck", word=word, template=True)))
+            self.assertEqual(evidence, c.view(self.out, "factcheck", word=word).split("\n", 2)[2])
+            self.assertIn("人間確認事項", evidence)
+            self.assertEqual("実際のWord" in evidence, bool(word))
+            self.assertNotIn("規則別確認結果", evidence)
+            if not word:
+                self.assertIn("一次候補（03）", evidence)
+                self.assertIn("| A-001 |", evidence)
+                self.assertIn("| 要対応 |", evidence)
+            self.assertIn("区分と対応を整合させてください。", evidence)
+            self.factcheck(word)
+            if not word:
+                word = Path(c.render(self.out, "1027")["word"])
+        self.assertTrue(c.verify(self.out)["passed"])
+
     def test_r3_finding_ids_are_validated_against_actual_rules(self):
         self.complete_primary()
         state = c.read(self.out)
@@ -100,10 +161,12 @@ class CompactTests(unittest.TestCase):
         self.assertTrue(c.verify(self.out)["passed"])
         finding["source_rule_ids"] = ["T2-999"]
         c.record(self.out, {"role": "director", "dispositions": [finding]})
-        self.factcheck(word)
-        result = c.verify(self.out)
+        result = c.preflight(self.out)
         self.assertFalse(result["passed"])
         self.assertFalse(next(x for x in result["checks"] if x["id"] == "disposition.valid")["passed"])
+        with self.assertRaisesRegex(ValueError, "Preliminary evidence changed"):
+            self.factcheck(word)
+        self.assertFalse(c.verify(self.out)["passed"])
 
     def test_human_revision_preserves_baseline_and_invalidates_current_word_verdict(self):
         word = self.complete()
@@ -246,6 +309,65 @@ class CompactTests(unittest.TestCase):
                 row.update(status="satisfied", source_ids=[receipt["sources"][0]["source_id"]], note="試験")
             c.record(self.out, receipt)
         self.assertEqual(set(c.read(self.out)["receipts"]), set(c.ROLES))
+
+    def test_pair_merges_crossed_visual_work_only_when_both_cover_every_page(self):
+        for i in range(2):
+            doc = Document()
+            doc.add_paragraph("研究目的と同意説明、情報の保管")
+            doc.save(self.study / f"both{i}.docx")
+        c.prepare(self.study, self.study / "99_プレチェック出力_pair", self.cache, ROOT / "rules")
+        self.out = self.study / "99_プレチェック出力_pair"
+        pair = []
+        for i, role in enumerate(c.ROLES):
+            first, body = c.view(self.out, role, with_template=True).split("\n", 1)
+            self.assertEqual(body, c.view(self.out, role))
+            r = json.loads(first)
+            r["reviewer"] = role
+            for src in r["sources"]:
+                src["status"] = "read"
+            for rule in r["rules"]:
+                rule.update(status="satisfied", note="合成試験", source_ids=[r["sources"][0]["source_id"]])
+            pair.append(r)
+        with self.assertRaisesRegex(ValueError, "visual check missing"):
+            c.record(self.out, *pair)
+        self.assertFalse(c.read(self.out)["receipts"])
+        paths = {s["source_id"]: s["source"] for s in json.loads(c.view(self.out, "sources"))}
+        for i, r in enumerate(pair):
+            for src in r["sources"]:
+                if f"both{i}.docx" in paths[src["source_id"]]:
+                    src["status"] = "visual_checked"
+        c.record(self.out, *reversed(pair))
+        self.assertEqual(set(c.read(self.out)["receipts"]), set(c.ROLES))
+
+    def test_final_requires_matching_review_pages_reviewer_and_images(self):
+        word = self.complete()
+        self.assertEqual(self.inspect.call_count, 1)
+        state = c.read(self.out)
+        r = state["checks"]["final"]["receipt"]
+        for change in (dict(overview_pages_checked=[1, 3]), dict(detail_pages_checked=[1]),
+                       dict(reviewer="different"), dict(visual_word_checked=False)):
+            with self.assertRaises(ValueError):
+                c.record(self.out, {**r, **change})
+        Path(state["pdf_review"]["folder"], "detail-3.png").unlink()
+        with self.assertRaisesRegex(ValueError, "preview"):
+            c.record(self.out, r)
+        c.view(self.out, "factcheck", word=word, all_pages=True)
+        self.assertEqual(c.read(self.out)["pdf_review"]["detail_pages"], [1, 2, 3])
+        with self.assertRaises(ValueError):
+            c.record(self.out, r)
+        self.assertFalse(c.verify(self.out)["passed"])
+
+    def test_pdf_failure_blocks_final_and_retry_does_not_rebuild_word(self):
+        self.complete_primary()
+        self.factcheck()
+        word = Path(c.render(self.out, "1027")["word"])
+        initial = p.digest(word)
+        self.inspect.side_effect = ValueError("converter unavailable")
+        with self.assertRaisesRegex(ValueError, "W-7"):
+            c.view(self.out, "factcheck", word=word)
+        self.assertFalse(c.read(self.out)["pdf_review"]["passed"])
+        self.assertFalse(c.verify(self.out)["passed"])
+        self.assertEqual(p.digest(word), initial)
 
 
 if __name__ == "__main__":

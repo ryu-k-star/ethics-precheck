@@ -1,3 +1,5 @@
 pdfplumber
 pypdf
 python-docx
+pypdfium2
+Pillow
